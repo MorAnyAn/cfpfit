@@ -93,5 +93,7 @@ features x features Gram matrix (about 2.5 GB for the free fit, 0.3 GB per block
 the n x 17,577 feature matrix. Tests compare it with the in-memory fit for the free and constrained models, with more
 and with fewer rows than features, and with a chunk size that does not divide the number of rows (agreement to about
 1e-7 relative). On the real pool (3,000 rows) an earlier standalone version of the same algorithm agreed with
-`fit` to 5e-9 (constrained) and 1.5e-7 (free) on predictions. Still to do: spot-check `chunk_rows` against the
-archived sweep outputs of the error-floor study on the compute host before the first release.
+`fit` to 5e-9 (constrained) and 1.5e-7 (free) on predictions. Spot-check on the 62-atom pool (compute host, `chunk_rows=2048`, penalty 1e-6, 1,000 held-out rows): predictions of
+`cfpfit.fit` agree with the standalone sweep of the error-floor study to 3e-12 (constrained) and 1e-8 (free) at 6,000
+and 12,000 rows. A chunk of 2,048 rows was several times faster than 256 (the rank update of the Gram matrix is
+memory-bound), so a larger `chunk_rows` is the better default for large feature counts.
