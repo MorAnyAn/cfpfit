@@ -97,3 +97,21 @@ and with fewer rows than features, and with a chunk size that does not divide th
 `cfpfit.fit` agree with the standalone sweep of the error-floor study to 3e-12 (constrained) and 1e-8 (free) at 6,000
 and 12,000 rows. A chunk of 2,048 rows was several times faster than 256 (the rank update of the Gram matrix is
 memory-bound), so a larger `chunk_rows` is the better default for large feature counts.
+
+### Cyclic groups C_n (2026-12-10)
+
+`Symmetry.cn(order, permutation)` builds the generator of C_n about z; `Symmetry.c3` calls it. `adapted_basis(action, order)`
+sorts the columns by irrep m = 0 .. n // 2, using the projectors (1/n) sum_s cos(2 pi m s / n) A^s (times 2 for a pair) and,
+for a pair, the complex structure (2/n) sum_s sin(2 pi m s / n) A^s that fixes the sense of rotation. It returns
+`(basis, counts)` in place of `(basis, n_invariant, n_pairs)`. The constrained fit loops over the irreps: real ridge/LASSO
+for m = 0 and m = n / 2, one complex coefficient per pair otherwise. Features of m = n / 2 are scaled without centring,
+like the pairs; only the invariant CFPs have an intercept. `coefficient_counts(symmetry)` returns the constrained and
+unconstrained numbers of coefficients.
+
+Checks: the toy C3 fits (ridge constrained and free, in memory and chunked, LASSO constrained; 60, 120 and 400 rows) agree
+with the C3-only code to 1e-10 relative. `tests/test_cn.py` covers n = 2 .. 6 on a molecule with one atom on the axis and
+two rings of n atoms: group order of both actions, irrep counts against the character formula, coefficient ratio near 1/n,
+noiseless recovery below the unconstrained count, covariance of noisy constrained fits (ridge and LASSO), insensitivity to
+a forbidden addition on a group-closed sample, and chunked against in-memory ridge. Reversing the sense of rotation of the
+pairs, or the sign of the imaginary part of the pair coefficient, makes these tests fail. Not done: a fit to ab initio data
+of a molecule with n other than 3; axes other than z; groups with more than one generator.

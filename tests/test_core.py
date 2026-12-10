@@ -33,7 +33,7 @@ def test_feature_counts_for_toy_molecule(toy):
     sym, _, _ = toy
     n = len(sym.rotation)
     i, j = np.triu_indices(n)
-    _, nf, pf = adapted_basis(sym.quadratic_action(i, j))
+    _, (nf, pf) = adapted_basis(sym.quadratic_action(i, j))
     total = n + len(i)
     assert nf + 2 * pf == total
     # C3 acts with trace 0 on displacements and quadratic features: invariants = total/3
@@ -88,14 +88,6 @@ def test_lasso_constrained_runs_and_is_close(toy):
     data = make_data(truth, rng, rows=150)
     s = fit(data, sym, method="lasso", penalty=1e-6, constrain=True, lasso_tol=1e-9, lasso_max_iter=50000)
     assert hessian_distance(s, truth, sym.weights) < 5.0
-
-
-def test_other_groups_not_implemented(toy):
-    sym, _, rng = toy
-    sym.order = 2
-    with pytest.raises(NotImplementedError):
-        fit(make_data(toy[1], rng, 10), sym)
-    sym.order = 3
 
 
 def test_fit_is_stable_to_roundoff_in_the_symmetry_matrix(toy):

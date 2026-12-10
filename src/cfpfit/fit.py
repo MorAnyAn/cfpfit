@@ -1,9 +1,10 @@
-"""Ridge and LASSO quadratic fits in a C3-adapted polynomial dictionary.
+"""Ridge and LASSO quadratic fits in a C_n-adapted polynomial dictionary.
 
 Conventions (kept identical to the original ml-cfp-mace study so archived
 results can be replayed): invariant features are centred on the training
 sample and divided by their RMS; the two members of a rotating pair share one
-scale; targets are Stevens-weighted CFPs divided by a single training scale;
+scale, and features that change sign under the generator (even n) are scaled
+without centring; targets are Stevens-weighted CFPs divided by a single training scale;
 ridge uses a mean-loss penalty (n * lambda added to the normal equations);
 LASSO uses the scikit-learn objective with alpha = penalty.
 """
@@ -16,7 +17,7 @@ from scipy import sparse
 from scipy.linalg import cho_factor, cho_solve, solve
 
 from .surface import Dataset, Surface
-from .symmetry import Symmetry, adapted_basis
+from .symmetry import Symmetry, adapted_basis, layout
 
 
 def _ridge(x, y, factor, penalty):
@@ -48,7 +49,9 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
         lasso_tol=3e-4, lasso_max_iter=1500, workers=1, chunk_rows=None):
     """Fit ``data`` and return a :class:`Surface`.
 
-    ``constrain=True`` fits only symmetry-allowed coefficients (C3-constrained).
+    ``constrain=True`` fits only symmetry-allowed coefficients (C_n-constrained): the CFPs
+    of each irrep of the group are fitted with the features of the same irrep, with real
+    coefficients for the one-dimensional irreps and one complex coefficient per pair.
     ``constrain=False`` fits all coefficients; call ``Surface.project`` for the
     post-fit group average. ``Surface.fit_info`` is not stored; LASSO solver
     iteration-cap counts are returned as ``surface.capped`` when applicable.
@@ -60,7 +63,6 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
     """
     if not isinstance(data, Dataset) or not isinstance(symmetry, Symmetry):
         raise TypeError("data must be a Dataset and symmetry a Symmetry")
-    symmetry._require_c3()
     if method not in ("ridge", "lasso"):
         raise ValueError("method must be 'ridge' or 'lasso'")
     u = data.displacement
@@ -70,10 +72,13 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
     w = symmetry.weights
     i, j = np.triu_indices(n)
     qscale = np.where(i == j, 1., np.sqrt(2))
-    basis, nf, pf = adapted_basis(symmetry.quadratic_action(i, j))
+    order = symmetry.order
+    basis, counts = adapted_basis(symmetry.quadratic_action(i, j), order)
     wa = symmetry.weighted_action
-    out_basis, ny, py = adapted_basis(sparse.csr_matrix(np.where(abs(wa) > 1e-13, wa, 0)))
+    out_basis, out_counts = adapted_basis(sparse.csr_matrix(np.where(abs(wa) > 1e-13, wa, 0)), order)
     q = out_basis.toarray()
+    fb, ob = layout(counts, order), layout(out_counts, order)   # feature and CFP columns per irrep
+    nf, ny = counts[0], out_counts[0]
 
     def raw(v):
         return np.column_stack((v, v[:, i] * v[:, j] * qscale)) @ basis
@@ -86,7 +91,7 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
         if method != "ridge":
             raise NotImplementedError("chunked fitting is implemented for ridge only")
         timings = {}
-        coef, intercept, offset, scale = _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py,
+        coef, intercept, offset, scale = _fit_chunked(u, t, b, ts, raw, fb, ob, basis.shape[1],
                                                       rows, penalty, constrain, int(chunk_rows), timings)
         surface = _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, 0)
         surface.timings = timings   # seconds: statistics pass, normal-equation pass, solve
@@ -98,34 +103,39 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
     offset = z[:, :nf].mean(axis=0)
     z[:, :nf] -= offset
     var = np.einsum("ij,ij->j", z, z) / rows
-    var[nf:nf + pf] = var[nf + pf:] = (var[nf:nf + pf] + var[nf + pf:]) / 2
+    _share_pair_scale(var, fb)
     scale = np.sqrt(var)
     scale[scale < 1e-15] = 1
     z /= scale
 
     if constrain:
-        pb = np.r_[b[:ny], np.zeros(2 * py)] / ts
+        pb = np.r_[b[:ny], np.zeros(27 - ny)] / ts
         y = t / ts - pb
-        a, c = z[:, nf:nf + pf], z[:, nf + pf:]
-        uu, vv = y[:, ny:ny + py], y[:, ny + py:]
-        inv_y = y[:, :ny]
-        if method == "ridge":
-            inv = _ridge(z[:, :nf], inv_y, rows, penalty)
-            pair = _ridge(a + 1j * c, uu + 1j * vv, 2 * rows, penalty)
-            cr, ci = pair.real, pair.imag
-        else:
-            inv, k1 = _lasso(z[:, :nf], inv_y, penalty, lasso_tol, lasso_max_iter, workers)
-            design = np.empty((2 * rows, 2 * pf), order="F")
-            design[:rows, :pf], design[:rows, pf:] = a, -c
-            design[rows:, :pf], design[rows:, pf:] = c, a
-            pair, k2 = _lasso(design, np.vstack((uu, vv)), penalty, lasso_tol, lasso_max_iter, workers)
-            cr, ci = np.split(pair, 2)
-            capped = k1 + k2
         coef = np.zeros((z.shape[1], 27))
-        coef[:nf, :ny] = inv
-        coef[nf:nf + pf, ny:ny + py] = coef[nf + pf:, ny + py:] = cr
-        coef[nf:nf + pf, ny + py:] = ci
-        coef[nf + pf:, ny:ny + py] = -ci
+        for (fa, fc), (oa, oc) in zip(fb, ob):
+            if fa.start == fa.stop or oa.start == oa.stop:
+                continue                       # no features or no CFPs of this irrep
+            if fc is None:                     # one-dimensional irrep: real coefficients
+                if method == "ridge":
+                    coef[fa, oa] = _ridge(z[:, fa], y[:, oa], rows, penalty)
+                else:
+                    coef[fa, oa], k = _lasso(z[:, fa], y[:, oa], penalty, lasso_tol, lasso_max_iter, workers)
+                    capped += k
+                continue
+            a, c = z[:, fa], z[:, fc]          # pair irrep: one complex coefficient per pair
+            uu, vv = y[:, oa], y[:, oc]
+            if method == "ridge":
+                pair = _ridge(a + 1j * c, uu + 1j * vv, 2 * rows, penalty)
+                cr, ci = pair.real, pair.imag
+            else:
+                pf = a.shape[1]
+                design = np.empty((2 * rows, 2 * pf), order="F")
+                design[:rows, :pf], design[:rows, pf:] = a, -c
+                design[rows:, :pf], design[rows:, pf:] = c, a
+                pair, k = _lasso(design, np.vstack((uu, vv)), penalty, lasso_tol, lasso_max_iter, workers)
+                cr, ci = np.split(pair, 2)
+                capped += k
+            _store_pair(coef, fa, fc, oa, oc, cr, ci)
         intercept = pb
     else:
         mean = z.mean(axis=0)
@@ -139,6 +149,38 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
     return _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, capped)
 
 
+def _share_pair_scale(var, fb):
+    """Give the two members of every rotating pair the mean of their variances (in place)."""
+    for fa, fc in fb:
+        if fc is not None:
+            var[fa] = var[fc] = (var[fa] + var[fc]) / 2
+
+
+def _store_pair(coef, fa, fc, oa, oc, cr, ci):
+    """Write the complex coefficient cr + i ci of (a + i c) -> (u + i v) as real blocks."""
+    coef[fa, oa] = coef[fc, oc] = cr
+    coef[fa, oc] = ci
+    coef[fc, oa] = -ci
+
+
+def coefficient_counts(symmetry):
+    """Independent real coefficients ``(constrained, unconstrained)`` of the 27 quadratic surfaces.
+
+    Both counts include the intercepts: one per invariant CFP in the constrained fit and
+    one per CFP in the unconstrained fit.
+    """
+    n = len(symmetry.rotation)
+    i, j = np.triu_indices(n)
+    order = symmetry.order
+    _, counts = adapted_basis(symmetry.quadratic_action(i, j), order)
+    wa = symmetry.weighted_action
+    _, out_counts = adapted_basis(sparse.csr_matrix(np.where(abs(wa) > 1e-13, wa, 0)), order)
+    constrained = out_counts[0]
+    for (fa, fc), (oa, _) in zip(layout(counts, order), layout(out_counts, order)):
+        constrained += (1 if fc is None else 2) * (fa.stop - fa.start) * (oa.stop - oa.start)
+    return constrained, 27 * (n + len(i) + 1)
+
+
 def _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, capped):
     """Map adapted, standardised coefficients back to the physical gradient and Hessian."""
     full_offset = np.r_[offset, np.zeros(len(scale) - nf)]
@@ -150,11 +192,11 @@ def _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, cap
     return surface
 
 
-def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chunk, timings=None):
+def _fit_chunked(u, t, b, ts, raw, fb, ob, ncol, rows, penalty, constrain, chunk, timings=None):
     """Ridge in the adapted basis with normal equations accumulated over row chunks."""
     timings = {} if timings is None else timings
     clock = time.perf_counter()
-    ncol = nf + 2 * pf
+    nf, ny = fb[0][0].stop, ob[0][0].stop
     s1 = np.zeros(ncol)
     s2 = np.zeros(ncol)
     for a in range(0, rows, chunk):
@@ -164,10 +206,10 @@ def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chu
     offset = s1[:nf] / rows
     var = s2 / rows
     var[:nf] -= offset ** 2
-    var[nf:nf + pf] = var[nf + pf:] = (var[nf:nf + pf] + var[nf + pf:]) / 2
+    _share_pair_scale(var, fb)
     scale = np.sqrt(var)
     scale[scale < 1e-15] = 1
-    off = np.r_[offset, np.zeros(2 * pf)]
+    off = np.r_[offset, np.zeros(ncol - nf)]
 
     def std(v):
         return (raw(v) - off) / scale
@@ -176,30 +218,39 @@ def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chu
     clock = time.perf_counter()
 
     if constrain:
-        pb = np.r_[b[:ny], np.zeros(2 * py)] / ts
+        pb = np.r_[b[:ny], np.zeros(27 - ny)] / ts
         y = t / ts - pb
-        gram_i = np.zeros((nf, nf)); rhs_i = np.zeros((nf, ny))
-        gaa = np.zeros((pf, pf)); gcc = np.zeros((pf, pf)); gac = np.zeros((pf, pf))
-        rhs_p = np.zeros((pf, py), complex)
+        size = lambda x: x.stop - x.start
+        active = [(fa, fc, oa, oc) for (fa, fc), (oa, oc) in zip(fb, ob) if size(fa) and size(oa)]
+        acc = []                               # per irrep: Gram matrices and right-hand side
+        for fa, fc, oa, oc in active:
+            k, p = size(fa), size(oa)
+            if fc is None:
+                acc.append([np.zeros((k, k)), np.zeros((k, p))])
+            else:
+                acc.append([np.zeros((k, k)), np.zeros((k, k)), np.zeros((k, k)), np.zeros((k, p), complex)])
         for a in range(0, rows, chunk):
             z = std(u[a:a + chunk]); yy = y[a:a + chunk]
-            zi, za, zc = z[:, :nf], z[:, nf:nf + pf], z[:, nf + pf:]
-            gram_i += zi.T @ zi; rhs_i += zi.T @ yy[:, :ny]
-            gaa += za.T @ za; gcc += zc.T @ zc; gac += za.T @ zc
-            uu, vv = yy[:, ny:ny + py], yy[:, ny + py:]
-            rhs_p += (za.T @ uu + zc.T @ vv) + 1j * (za.T @ vv - zc.T @ uu)
+            for (fa, fc, oa, oc), m in zip(active, acc):
+                if fc is None:
+                    zi = z[:, fa]
+                    m[0] += zi.T @ zi; m[1] += zi.T @ yy[:, oa]
+                else:
+                    za, zc, uu, vv = z[:, fa], z[:, fc], yy[:, oa], yy[:, oc]
+                    m[0] += za.T @ za; m[1] += zc.T @ zc; m[2] += za.T @ zc
+                    m[3] += (za.T @ uu + zc.T @ vv) + 1j * (za.T @ vv - zc.T @ uu)
         timings["normal_equations"] = time.perf_counter() - clock
         clock = time.perf_counter()
-        gram_i[np.diag_indices(nf)] += rows * penalty
-        inv = solve(gram_i, rhs_i, assume_a="pos", overwrite_a=True)
-        gram_p = (gaa + gcc) + 1j * (gac - gac.T)
-        gram_p[np.diag_indices(pf)] += 2 * rows * penalty
-        pair = solve(gram_p, rhs_p, assume_a="pos", overwrite_a=True)
         coef = np.zeros((ncol, 27))
-        coef[:nf, :ny] = inv
-        coef[nf:nf + pf, ny:ny + py] = coef[nf + pf:, ny + py:] = pair.real
-        coef[nf:nf + pf, ny + py:] = pair.imag
-        coef[nf + pf:, ny:ny + py] = -pair.imag
+        for (fa, fc, oa, oc), m in zip(active, acc):
+            if fc is None:
+                m[0][np.diag_indices(len(m[0]))] += rows * penalty
+                coef[fa, oa] = solve(m[0], m[1], assume_a="pos", overwrite_a=True)
+            else:
+                gram_p = (m[0] + m[1]) + 1j * (m[2] - m[2].T)
+                gram_p[np.diag_indices(len(gram_p))] += 2 * rows * penalty
+                pair = solve(gram_p, m[3], assume_a="pos", overwrite_a=True)
+                _store_pair(coef, fa, fc, oa, oc, pair.real, pair.imag)
         timings["solve"] = time.perf_counter() - clock
         return coef, pb, offset, scale
     yf = (t - b) / ts

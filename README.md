@@ -16,8 +16,9 @@ and returns the CFP **gradient** and **Hessian** (the second Cartesian derivativ
 Ridge and LASSO are available, either unconstrained, with a post-fit group average, or
 **constrained** to the covariant surfaces of the molecular point group.
 
-Status: early development (0.0.1). Only the cyclic group $`C_3`$ about $`z`$ is implemented, behind an interface
-that other groups can be added to. There is no command-line interface yet.
+Status: early development (0.0.1). The cyclic groups $`C_n`$ about $`z`$ are implemented, behind an interface
+that other groups can be added to. $`C_3`$ is tested on synthetic and on ab initio data; the other orders
+($`n = 2, 4, 5, 6`$) are tested on synthetic molecules only. There is no command-line interface yet.
 
 ## What the constraint does
 
@@ -27,10 +28,13 @@ For a symmetry operation with displacement action $`R`$ and CFP action $`D`$, a 
 B(Ru) = D\,B(u).
 ```
 
-`cfpfit` builds a basis of the feature space adapted to the operation (invariant
-features and rotating pairs) and fits only the coefficients that a covariant surface may have: invariant
-outputs from invariant features, rotating output pairs from rotating feature pairs through one complex
-number each. For $`C_3`$ and 62 atoms this is 158,202 parameters instead of 474,606. The theory, the block
+`cfpfit` builds a basis of the feature space adapted to the operation and fits only the coefficients that a
+covariant surface may have. The features and the CFPs are sorted by the irreducible representations of
+$`C_n`$: invariant ones, ones that change sign (even $`n`$), and pairs that the operation rotates by
+$`2\pi m/n`$. CFPs of one representation are fitted with the features of the same representation, with real
+coefficients for the first two kinds and one complex number per pair of pairs. This leaves about $`1/n`$ of
+the coefficients; `cfpfit.fit.coefficient_counts(sym)` returns both counts. For $`C_3`$ and 62 atoms this is
+158,202 parameters instead of 474,606. The theory, the block
 structure and the fitting workflow are written out in the development note of the accompanying study
 (`constrained-fit-theory.pdf`, to be added here).
 
@@ -44,8 +48,8 @@ structure and the fitting workflow are written out in the development note of th
     import numpy as np
     from cfpfit import Dataset, Symmetry, fit, hessian_distance
 
-    # permutation[a] = atom that atom a moves to under a +120 degree rotation about z
-    sym = Symmetry.c3(permutation, j=3.5)
+    # permutation[a] = atom that atom a moves to under a rotation by +360/n degrees about z
+    sym = Symmetry.cn(3, permutation, j=3.5)     # Symmetry.c3(permutation) is the same
 
     data = Dataset(displacement, cfp)        # (n, 3N) in angstrom; (n, 27) in cm^-1
     surf = fit(data, sym, method="ridge", penalty=1e-6, constrain=True)

@@ -1,8 +1,13 @@
 """Point-group action on Cartesian displacements and on the CFP vector.
 
-Only the cyclic group C3 about z is implemented. The class stores the
-displacement action R, the CFP action D (physical and Stevens-weighted) and
-the group order, so that other groups can be added behind the same interface.
+Cyclic groups C_n about z are implemented. The class stores the displacement
+action R, the CFP action D (physical and Stevens-weighted) and the group
+order, so that other groups can be added behind the same interface.
+
+The irreducible representations of C_n are labelled by m = 0 .. n // 2: the
+generator multiplies a vector of irrep m by exp(+-2 pi i m / n). m = 0 is
+invariant, m = n / 2 (even n) changes sign, and every other m is a pair of
+real vectors that the generator rotates by 2 pi m / n.
 """
 from dataclasses import dataclass
 
@@ -25,17 +30,30 @@ class Symmetry:
     order: int = 3
 
     @classmethod
-    def c3(cls, permutation, j=3.5):
-        """C3 about z; ``permutation[a]`` is the atom that atom a maps to under +120 deg."""
+    def cn(cls, order, permutation, j=3.5):
+        """C_n about z; ``permutation[a]`` is the atom that atom a maps to under +360/n deg."""
+        order = int(order)
+        if order < 2:
+            raise ValueError("order must be at least 2")
         permutation = np.asarray(permutation)
         if sorted(permutation) != list(range(len(permutation))):
             raise ValueError("permutation must contain every atom once")
-        a = 2 * np.pi / 3
+        cycle = np.arange(len(permutation))
+        for _ in range(order):
+            cycle = permutation[cycle]
+        if not np.array_equal(cycle, np.arange(len(permutation))):
+            raise ValueError(f"permutation applied {order} times must return every atom to itself")
+        a = 2 * np.pi / order
         spatial = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
         rotation = np.kron(np.eye(len(permutation))[permutation].T, spatial)
-        np.testing.assert_allclose(np.linalg.matrix_power(rotation, 3), np.eye(len(rotation)), atol=1e-14)
-        _, action, weights = stevens_operators(j, 3)
-        return cls(rotation, action, weights, 3)
+        np.testing.assert_allclose(np.linalg.matrix_power(rotation, order), np.eye(len(rotation)), atol=1e-13)
+        _, action, weights = stevens_operators(j, order)
+        return cls(rotation, action, weights, order)
+
+    @classmethod
+    def c3(cls, permutation, j=3.5):
+        """C3 about z; ``permutation[a]`` is the atom that atom a maps to under +120 deg."""
+        return cls.cn(3, permutation, j)
 
     @property
     def weighted_action(self):
@@ -51,10 +69,6 @@ class Symmetry:
         d = x - origin
         mean = sum(np.linalg.matrix_power(self.rotation, s) @ d for s in range(self.order)) / self.order
         return origin + mean
-
-    def _require_c3(self):
-        if self.order != 3:
-            raise NotImplementedError("only C3 is implemented")
 
     def project(self, gradient, hessian):
         """Group-average gradient (27, 3N) and Hessian (27, 3N, 3N) of the CFPs."""
@@ -87,54 +101,92 @@ class Symmetry:
         return sparse.block_diag((sparse.csr_matrix(rotation), quad), format="csr")
 
 
-def adapted_basis(action):
-    """Orthonormal C3-adapted columns ordered invariant, first of each pair, second.
+def irreps(order):
+    """``[(m, is_pair), ...]`` for m = 0 .. order // 2; pairs are the two-dimensional real irreps."""
+    return [(m, m != 0 and 2 * m != order) for m in range(order // 2 + 1)]
 
-    Returns ``(basis, n_invariant, n_pairs)`` with
-    ``action @ basis == basis @ canonical`` (rotation by 120 degrees in each pair).
+
+def _gram_schmidt(projector, generator=None):
+    """Deterministic orthonormal basis of the range of ``projector``, taken from its columns.
+
+    An eigendecomposition would return an arbitrary basis of this degenerate eigenspace, and
+    the standardized fit depends on the basis through per-column scaling. With ``generator``
+    (the complex structure of a pair irrep) each vector v is followed by its partner
+    ``generator @ v`` and both lists are returned.
     """
+    first, second = [], []
+    remaining = projector.copy()
+    for column in range(len(projector)):
+        v = remaining[:, column]
+        norm = np.linalg.norm(v)
+        if norm > 1e-9:
+            v = v / norm
+            first.append(v)
+            remaining -= np.outer(v, v)
+            if generator is not None:
+                w = generator @ v
+                second.append(w)
+                remaining -= np.outer(w, w)
+    return first, second
+
+
+def adapted_basis(action, order=3):
+    """Orthonormal C_n-adapted columns of an orthogonal ``action`` with ``action**order == 1``.
+
+    Columns are ordered by irrep m = 0 .. order // 2; a pair irrep contributes the first
+    members of all its pairs, then the second members. Returns ``(basis, counts)`` where
+    ``counts[m]`` is the number of vectors (pairs, for a pair irrep) of irrep m, and
+    ``action @ basis == basis @ canonical``: identity for m = 0, minus identity for
+    m = order / 2, and a rotation by 2 pi m / order in each pair.
+    """
+    kinds = irreps(order)
     count, labels = connected_components(action, directed=False)
-    blocks = [[], [], []]
+    groups = [([], []) for _ in kinds]
     for component in np.split(np.argsort(labels, kind="stable"),
                               np.cumsum(np.bincount(labels, minlength=count))[:-1]):
         block = action[component][:, component].toarray()
-        invariant = (np.eye(len(block)) + block + block.T) / 3
-        # Deterministic Gram-Schmidt over projector columns. An eigendecomposition would
-        # return an arbitrary basis of this degenerate eigenspace, and the standardized
-        # fit depends on the basis through per-column scaling.
-        fixed = []
-        remaining = invariant.copy()
-        for column in range(len(block)):
-            v = remaining[:, column]
-            norm = np.linalg.norm(v)
-            if norm > 1e-9:
-                v = v / norm
-                fixed.append(v)
-                remaining -= np.outer(v, v)
-        residual = np.eye(len(block)) - invariant
-        first, second = [], []
-        generator = (block - block.T) / np.sqrt(3)
-        for column in range(len(block)):
-            v = residual[:, column]
-            norm = np.linalg.norm(v)
-            if norm > 1e-9:
-                v = v / norm
-                w = generator @ v
-                first.append(v)
-                second.append(w)
-                residual -= np.outer(v, v) + np.outer(w, w)
-        for group, vecs in zip(blocks, [fixed, first, second]):
-            group.extend((component, v) for v in vecs)
-    columns = sum(blocks, [])
+        powers = [np.eye(len(block))]
+        for _ in range(order - 1):
+            powers.append(powers[-1] @ block)
+        for (m, pair), (first, second) in zip(kinds, groups):
+            phase = 2 * np.pi * m * np.arange(order) / order
+            projector = sum(c * p for c, p in zip(np.cos(phase), powers)) * ((2 if pair else 1) / order)
+            generator = sum(c * p for c, p in zip(np.sin(phase), powers)) * (2 / order) if pair else None
+            v, w = _gram_schmidt(projector, generator)
+            first.extend((component, x) for x in v)
+            second.extend((component, x) for x in w)
+    columns = [c for first, second in groups for c in first + second]
+    counts = [len(first) for first, _ in groups]
     indices = np.concatenate([ix for ix, _ in columns])
     values = np.concatenate([v for _, v in columns])
     positions = np.r_[0, np.cumsum([len(v) for _, v in columns])]
     basis = sparse.csc_matrix((values, indices, positions), shape=action.shape)
-    fixed, paired = map(len, blocks[:2])
-    assert fixed + 2 * paired == len(columns) == action.shape[0]
+    assert len(columns) == action.shape[0], "the action does not decompose into C_n irreps"
     assert sparse.linalg.norm(basis.T @ basis - sparse.eye(len(columns))) < 1e-9
-    canonical = sparse.block_diag((sparse.eye(fixed), sparse.bmat(
-        [[-.5 * sparse.eye(paired), -np.sqrt(3) / 2 * sparse.eye(paired)],
-         [np.sqrt(3) / 2 * sparse.eye(paired), -.5 * sparse.eye(paired)]])), format="csr")
+    blocks = []
+    for (m, pair), k in zip(kinds, counts):
+        if k == 0:
+            continue
+        if pair:
+            c, sn = np.cos(2 * np.pi * m / order), np.sin(2 * np.pi * m / order)
+            blocks.append(sparse.bmat([[c * sparse.eye(k), -sn * sparse.eye(k)],
+                                       [sn * sparse.eye(k), c * sparse.eye(k)]]))
+        else:
+            blocks.append((1 if m == 0 else -1) * sparse.eye(k))
+    canonical = sparse.block_diag(blocks, format="csr")
     assert sparse.linalg.norm(action @ basis - basis @ canonical) < 1e-9
-    return basis, fixed, paired
+    return basis, counts
+
+
+def layout(counts, order):
+    """Column slices ``[(first, second_or_None), ...]`` per irrep for ``adapted_basis`` columns."""
+    slices, start = [], 0
+    for (m, pair), k in zip(irreps(order), counts):
+        first = slice(start, start + k)
+        start += k
+        second = None
+        if pair:
+            second = slice(start, start + k)
+            start += k
+        slices.append((first, second))
+    return slices
