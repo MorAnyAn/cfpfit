@@ -7,6 +7,7 @@ scale; targets are Stevens-weighted CFPs divided by a single training scale;
 ridge uses a mean-loss penalty (n * lambda added to the normal equations);
 LASSO uses the scikit-learn objective with alpha = penalty.
 """
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
@@ -84,9 +85,12 @@ def fit(data, symmetry, method="ridge", penalty=1e-6, constrain=True,
     if chunk_rows is not None:
         if method != "ridge":
             raise NotImplementedError("chunked fitting is implemented for ridge only")
+        timings = {}
         coef, intercept, offset, scale = _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py,
-                                                      rows, penalty, constrain, int(chunk_rows))
-        return _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, 0)
+                                                      rows, penalty, constrain, int(chunk_rows), timings)
+        surface = _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, 0)
+        surface.timings = timings   # seconds: statistics pass, normal-equation pass, solve
+        return surface
 
     z = np.empty((rows, basis.shape[1]))
     for s in range(0, rows, 128):
@@ -146,8 +150,10 @@ def _surface(coef, intercept, offset, scale, basis, q, w, ts, n, qscale, nf, cap
     return surface
 
 
-def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chunk):
+def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chunk, timings=None):
     """Ridge in the adapted basis with normal equations accumulated over row chunks."""
+    timings = {} if timings is None else timings
+    clock = time.perf_counter()
     ncol = nf + 2 * pf
     s1 = np.zeros(ncol)
     s2 = np.zeros(ncol)
@@ -166,6 +172,9 @@ def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chu
     def std(v):
         return (raw(v) - off) / scale
 
+    timings["statistics"] = time.perf_counter() - clock
+    clock = time.perf_counter()
+
     if constrain:
         pb = np.r_[b[:ny], np.zeros(2 * py)] / ts
         y = t / ts - pb
@@ -179,6 +188,8 @@ def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chu
             gaa += za.T @ za; gcc += zc.T @ zc; gac += za.T @ zc
             uu, vv = yy[:, ny:ny + py], yy[:, ny + py:]
             rhs_p += (za.T @ uu + zc.T @ vv) + 1j * (za.T @ vv - zc.T @ uu)
+        timings["normal_equations"] = time.perf_counter() - clock
+        clock = time.perf_counter()
         gram_i[np.diag_indices(nf)] += rows * penalty
         inv = solve(gram_i, rhs_i, assume_a="pos", overwrite_a=True)
         gram_p = (gaa + gcc) + 1j * (gac - gac.T)
@@ -189,15 +200,19 @@ def _fit_chunked(u, t, b, ts, raw, nf, pf, ny, py, rows, penalty, constrain, chu
         coef[nf:nf + pf, ny:ny + py] = coef[nf + pf:, ny + py:] = pair.real
         coef[nf:nf + pf, ny + py:] = pair.imag
         coef[nf + pf:, ny:ny + py] = -pair.imag
+        timings["solve"] = time.perf_counter() - clock
         return coef, pb, offset, scale
     yf = (t - b) / ts
     gram = np.zeros((ncol, ncol)); rhs = np.zeros((ncol, 27)); sz = np.zeros(ncol)
     for a in range(0, rows, chunk):
         z = std(u[a:a + chunk])
         gram += z.T @ z; rhs += z.T @ yf[a:a + chunk]; sz += z.sum(0)
+    timings["normal_equations"] = time.perf_counter() - clock
+    clock = time.perf_counter()
     mean = sz / rows
     gram -= rows * np.outer(mean, mean)
     gram[np.diag_indices(ncol)] += rows * penalty
     factor = cho_factor(gram, overwrite_a=True, check_finite=False)
     coef = cho_solve(factor, rhs, check_finite=False)
+    timings["solve"] = time.perf_counter() - clock
     return coef, b / ts - mean @ coef, offset, scale
